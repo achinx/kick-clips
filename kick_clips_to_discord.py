@@ -32,7 +32,7 @@ import requests
 CHANNEL = os.environ.get("KICK_CHANNEL", "sonnyreeves")
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
 # To get clips in your DMs instead of a channel, set these two (see README.md):
-BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "")
+BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip().strip('"').removeprefix("Bot ").strip()
 USER_ID = os.environ.get("DISCORD_USER_ID", "1228112261793710161")  # chinx
 POLL_MINUTES = float(os.environ.get("POLL_MINUTES", "3"))
 # Discord upload limit: 10 MB on an unboosted server, 50 MB at boost level 2, 100 MB at level 3.
@@ -180,6 +180,11 @@ def discord_target():
         if _dm_channel_id is None:
             r = requests.post("https://discord.com/api/v10/users/@me/channels",
                               headers=headers, json={"recipient_id": USER_ID}, timeout=30)
+            if r.status_code == 401:
+                hint = ("That isn't a bot token: it should have two dots in it. You may have copied the "
+                        "Public Key, Application ID or Client Secret instead.") if BOT_TOKEN.count(".") != 2 \
+                    else "Discord rejected the token. Reset it on the Bot page and update the secret."
+                raise RuntimeError(f"Bot token rejected (HTTP 401). {hint} Token length: {len(BOT_TOKEN)} characters.")
             if r.status_code != 200:
                 raise RuntimeError(f"Couldn't open a DM with user {USER_ID} (HTTP {r.status_code}): {r.text[:300]}\n"
                                    "Check the bot is in a server you're in and your DMs from server members are on.")
