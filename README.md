@@ -59,3 +59,16 @@ Banner size and position are set at the top of the script (`OVERLAY_WIDTH`, `GAP
 - The script reads Kick's clips through the same unofficial endpoint the website uses. If Kick changes it, the script logs "Check failed" until it's updated.
 - `seen_clips.json` tracks which clips have been sent. Delete it to start fresh.
 - Finished videos are also kept in `rendered/`.
+
+## Multiple creators
+`creators.json` lists each Kick channel and where its clips go:
+```json
+{
+  "sonnyreeves": "dm",
+  "dgdecor": "123456789012345678"
+}
+```
+- `"dm"` sends the clips to your Discord DMs. A number is a Discord channel ID (long-press the channel → Copy Channel ID, with Developer Mode on).
+- The bot needs **View Channel**, **Send Messages** and **Attach Files** in each channel.
+- Banners go in `banners/<kick name>.png`. A creator with no banner gets an automatic one made from `overlay.png` with their name on it.
+- A newly added creator starts with just their newest clip, so the channel doesn't get flooded with old ones.

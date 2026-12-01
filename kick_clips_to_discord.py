@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 """
-Kick clips -> 9:16 TikTok-ready video with overlay -> Discord.
+Kick clips -> 9:16 TikTok-ready video with banner + watermark -> Discord.
 
-Every few minutes this checks kick.com/sonnyreeves for new clips. For each new one it:
+Every few minutes this checks each creator in creators.json for new Kick clips.
+For each new clip it:
   1. downloads the clip
-  2. makes a 1080x1920 vertical video: blurred, zoomed copy of the clip
-     behind, the full clip in the middle, the KICK banner underneath
-  3. posts the MP4 to your Discord channel through a webhook
+  2. makes a 1080x1920 vertical video: blurred background, zoomed clip in the
+     middle, that creator's KICK banner over the bottom of the clip, and the
+     watermark just above the banner
+  3. posts the MP4 to that creator's Discord channel (or your DMs)
 
-Setup:
-  pip install requests curl_cffi
-  install ffmpeg (https://ffmpeg.org) so `ffmpeg` and `ffprobe` work in a terminal
-  set DISCORD_WEBHOOK_URL (see README.md), then:  python kick_clips_to_discord.py
+creators.json maps each Kick channel name to where its clips go:
+  {
+    "sonnyreeves": "dm",                    <- your Discord DMs
+    "dgdecor": "123456789012345678"         <- a Discord channel ID
+  }
+
+Banners: banners/<kick name>.png. If a creator has no banner yet, one is made
+from overlay.png with their name on it.
 
 Test the look on any local video without Kick or Discord:
-  python kick_clips_to_discord.py --render-only some_clip.mp4
+  python kick_clips_to_discord.py --render-only some_clip.mp4 [--creator dgdecor]
 """
 
 import argparse
@@ -29,24 +35,24 @@ from pathlib import Path
 import requests
 
 # ---------------------------------------------------------------- settings ---
-CHANNEL = os.environ.get("KICK_CHANNEL", "sonnyreeves")
-WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
-# To get clips in your DMs instead of a channel, set these two (see README.md):
 BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip().strip('"').removeprefix("Bot ").strip()
-USER_ID = os.environ.get("DISCORD_USER_ID", "1228112261793710161")  # chinx
+USER_ID = os.environ.get("DISCORD_USER_ID", "1228112261793710161")  # chinx, for "dm"
 POLL_MINUTES = float(os.environ.get("POLL_MINUTES", "3"))
-# Discord upload limit: 10 MB on an unboosted server, 50 MB at boost level 2, 100 MB at level 3.
+# Discord upload limit for bots: 10 MB (more only on boosted servers).
 MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "10"))
 
 HERE = Path(__file__).resolve().parent
-OVERLAY_PNG = Path(os.environ.get("OVERLAY_PNG", HERE / "overlay.png"))
+CREATORS_FILE = HERE / "creators.json"
+BANNER_DIR = HERE / "banners"
+TEMPLATE_BANNER = HERE / "overlay.png"     # used to make a banner for creators without one
+FONT = HERE / "fonts" / "Anton-Regular.ttf"
 STATE_FILE = HERE / "seen_clips.json"
-OUTPUT_DIR = HERE / "rendered"           # finished videos are kept here as well
+OUTPUT_DIR = HERE / "rendered"
 
 W, H = 1080, 1920                          # TikTok frame
 OVERLAY_WIDTH = 1080                       # banner width on screen (px): full width, edge to edge
-CLIP_ZOOM = 1.25                           # zoom the clip in a little (sides get trimmed to fit 1080 wide)
-BANNER_OVER_CLIP = True                    # banner sits over the bottom of the clip (its bottom edge = clip's bottom edge)
+CLIP_ZOOM = 1.25                           # zoom the clip in (sides get trimmed to fit 1080 wide)
+BANNER_OVER_CLIP = True                    # banner sits over the bottom of the clip
 GAP_BELOW_CLIP = 0                         # only used when BANNER_OVER_CLIP is False
 WATERMARK_PNG = HERE / "watermark.png"     # optional: centred just above the banner
 WATERMARK_WIDTH = 90                       # px
@@ -54,13 +60,9 @@ WATERMARK_OPACITY = 0.20                   # 20%
 WATERMARK_GAP = 12                         # px between watermark and the top of the banner bar
 BOTTOM_SAFE = 380                          # keep banner above TikTok's caption/buttons area
 
-BROWSER_HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"),
-    "Accept": "application/json",
-    "Referer": f"https://kick.com/{CHANNEL}/clips",
-}
-
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+API = "https://discord.com/api/v10"
 
 ONCE = False
 
@@ -69,27 +71,43 @@ def log(msg):
     print(time.strftime("[%Y-%m-%d %H:%M:%S]"), msg, flush=True)
 
 
+def gh_error(title, msg):
+    if os.environ.get("GITHUB_ACTIONS"):
+        msg = str(msg).replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+        print(f"::error title={title}::{msg}", flush=True)
+
+
+# ------------------------------------------------------------------ config ---
+def load_creators():
+    if not CREATORS_FILE.exists():
+        sys.exit("creators.json not found.")
+    raw = json.loads(CREATORS_FILE.read_text())
+    return {k.strip().lower(): str(v).strip() for k, v in raw.items() if not k.startswith("_")}
+
+
 # ------------------------------------------------------------- Kick lookup ---
-def http_get_json(url):
+def http_get_json(url, referer):
     """Kick's site sits behind Cloudflare, so a plain request is sometimes blocked.
     If it is, retry with curl_cffi, which looks like a real Chrome browser."""
-    r = requests.get(url, headers=BROWSER_HEADERS, timeout=30)
+    r = requests.get(url, headers={"User-Agent": UA, "Accept": "application/json", "Referer": referer},
+                     timeout=30)
     if r.status_code == 200:
         return r.json()
+    if r.status_code == 404:
+        raise RuntimeError("Kick channel not found (check the spelling in creators.json)")
     try:
         from curl_cffi import requests as cffi
     except ImportError:
-        raise RuntimeError(f"Kick returned HTTP {r.status_code}. "
-                           "Run `pip install curl_cffi` so the script can get past Cloudflare.")
+        raise RuntimeError(f"Kick returned HTTP {r.status_code}. Run `pip install curl_cffi`.")
     r = cffi.get(url, impersonate="chrome", timeout=30)
     r.raise_for_status()
     return r.json()
 
 
-def fetch_latest_clips():
-    """Newest clips first. This is the same (unofficial) endpoint kick.com's own
-    clips page uses, so it could change without notice."""
-    data = http_get_json(f"https://kick.com/api/v2/channels/{CHANNEL}/clips?sort=date&time=all")
+def fetch_latest_clips(channel):
+    """Newest clips first. Same (unofficial) endpoint kick.com's own clips page uses."""
+    data = http_get_json(f"https://kick.com/api/v2/channels/{channel}/clips?sort=date&time=all",
+                         f"https://kick.com/{channel}/clips")
     clips = data.get("clips", data if isinstance(data, list) else [])
     out = []
     for c in clips:
@@ -98,10 +116,43 @@ def fetch_latest_clips():
             "title": (c.get("title") or "Kick clip").strip(),
             "source": c.get("video_url") or c.get("clip_url"),
             "clipper": ((c.get("creator") or {}).get("username")) or "someone",
-            "url": f"https://kick.com/{CHANNEL}/clips/{c.get('id')}",
-            "duration": c.get("duration"),
+            "url": f"https://kick.com/{channel}/clips/{c.get('id')}",
+            "channel": channel,
         })
     return [c for c in out if c["id"] and c["source"]]
+
+
+# ----------------------------------------------------------------- banners ---
+def banner_for(channel):
+    """banners/<channel>.png if you've added one, otherwise a copy of overlay.png
+    with KICK.COM/<CHANNEL> written on it."""
+    for ext in ("png", "PNG"):
+        p = BANNER_DIR / f"{channel}.{ext}"
+        if p.exists():
+            return p
+    auto = Path(tempfile.gettempdir()) / f"kick_banner_{channel}.png"
+    if not auto.exists():
+        from PIL import Image, ImageDraw, ImageFont
+        im = Image.open(TEMPLATE_BANNER).convert("RGBA")
+        d = ImageDraw.Draw(im)
+        d.rectangle((520, 50, 1060, 90), fill=(0, 0, 0, 255))   # cover the old URL
+        text = f"KICK.COM/{channel.upper()}"
+        size = 40
+        while True:
+            f = ImageFont.truetype(str(FONT), size)
+            l, t, r, b = d.textbbox((0, 0), "H", font=f)
+            if b - t <= 25 or size <= 10:
+                break
+            size -= 1
+        while d.textlength(text, font=f) > 670 and size > 10:
+            size -= 1
+            f = ImageFont.truetype(str(FONT), size)
+        tw = d.textlength(text, font=f)
+        x = min(max(706 - tw / 2, 380), 1050 - tw)
+        l, t, r, b = d.textbbox((0, 0), "H", font=f)
+        d.text((x, 69 - (t + b) / 2), text, font=f, fill=(255, 255, 255, 255))
+        im.save(auto)
+    return auto
 
 
 # ------------------------------------------------------------------ ffmpeg ---
@@ -123,44 +174,37 @@ def probe(path):
 
 def download(source, dest):
     # Works for both .mp4 links and .m3u8 (HLS) playlists.
-    ua = ["-user_agent", BROWSER_HEADERS["User-Agent"]] if source.startswith("http") else []
+    ua = ["-user_agent", UA] if source.startswith("http") else []
     run(["ffmpeg", "-y", "-loglevel", "error", *ua,
          "-i", source, "-c", "copy", "-bsf:a", "aac_adtstoasc", str(dest)])
 
 
-def render_vertical(src, dest, max_mb=MAX_UPLOAD_MB):
+def render_vertical(src, dest, banner, max_mb=MAX_UPLOAD_MB):
+    from PIL import Image
     sw, sh, duration, has_audio = probe(src)
 
-    # Fit the clip inside the frame (16:9 -> 1080x608), centred.
     scale = min(W / sw, H / sh) * CLIP_ZOOM
     zw, zh = int(sw * scale) // 2 * 2, int(sh * scale) // 2 * 2   # zoomed size
     fw, fh = min(zw, W), min(zh, H)                                 # visible size after trimming
     fy = (H - fh) // 2
 
-    # Banner directly under the clip, kept clear of TikTok's bottom UI.
-    from PIL import Image
-    ov_img = Image.open(OVERLAY_PNG).convert("RGBA")
+    ov_img = Image.open(banner).convert("RGBA")
     ow, oh_src = ov_img.size
     oh = round(oh_src * OVERLAY_WIDTH / ow)
-    # Find where the solid bar starts (the KICK tab above it can sit over the clip).
+    # Where the solid bar starts (anything above it, like the KICK tab, sits over the clip).
     alpha = ov_img.split()[3]
     bar_top_src = next((y for y in range(oh_src)
                         if sum(alpha.getpixel((x, y)) > 128 for x in range(0, ow, 4)) > ow // 4 * 0.9), 0)
     bar_top = round(bar_top_src * OVERLAY_WIDTH / ow)
-    if BANNER_OVER_CLIP:
-        oy = fy + fh - oh
-    else:
-        oy = fy + fh - bar_top + GAP_BELOW_CLIP
+    oy = fy + fh - oh if BANNER_OVER_CLIP else fy + fh - bar_top + GAP_BELOW_CLIP
     oy = min(oy, H - BOTTOM_SAFE - oh)
 
     use_wm = WATERMARK_PNG.exists()
     if use_wm:
         wmw, wmh_src = Image.open(WATERMARK_PNG).size
-        wmh = round(wmh_src * WATERMARK_WIDTH / wmw)
-        wy = oy + bar_top - WATERMARK_GAP - wmh
+        wy = oy + bar_top - WATERMARK_GAP - round(wmh_src * WATERMARK_WIDTH / wmw)
 
     filters = (
-        # background: zoom to fill, blur (done small for speed), darken slightly
         f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
         f"scale={W//4}:{H//4},boxblur=12:3,scale={W}:{H},eq=brightness=-0.08:saturation=1.1[bg];"
         f"[0:v]scale={zw}:{zh},crop={fw}:{fh}[fg];"
@@ -175,7 +219,7 @@ def render_vertical(src, dest, max_mb=MAX_UPLOAD_MB):
     filters += ",format=yuv420p,fps=30[v]"
 
     def encode(extra):
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-loop", "1", "-i", str(OVERLAY_PNG),
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-loop", "1", "-i", str(banner),
                *(["-loop", "1", "-i", str(WATERMARK_PNG)] if use_wm else []),
                "-filter_complex", filters, "-map", "[v]"]
         if has_audio:
@@ -186,11 +230,9 @@ def render_vertical(src, dest, max_mb=MAX_UPLOAD_MB):
 
     encode(["-crf", "21", "-maxrate", "8M", "-bufsize", "16M"])
 
-    # Too big for Discord? Re-encode at a bitrate that fits.
     limit = max_mb * 1024 * 1024 * 0.95
     if dest.stat().st_size > limit:
-        kbps = int(limit * 8 / duration / 1000) - (128 if has_audio else 0)
-        kbps = max(kbps, 300)
+        kbps = max(int(limit * 8 / duration / 1000) - (128 if has_audio else 0), 300)
         log(f"  {dest.stat().st_size/1e6:.1f} MB is over the limit, re-encoding at {kbps} kbps")
         encode(["-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps*2}k"])
     return dest
@@ -200,126 +242,145 @@ def render_vertical(src, dest, max_mb=MAX_UPLOAD_MB):
 _dm_channel_id = None
 
 
-def discord_target():
-    """Returns (url, headers). If a bot token + user ID are set, the video goes to
-    your DMs; otherwise it goes to the webhook channel."""
+def auth():
+    return {"Authorization": f"Bot {BOT_TOKEN}"}
+
+
+def explain_discord_error(r, where):
+    if r.status_code == 401:
+        hint = ("That isn't a bot token: it should have two dots in it." if BOT_TOKEN.count(".") != 2
+                else "Reset the token on the Bot page and update the DISCORD_BOT_TOKEN secret.")
+        return f"Bot token rejected (HTTP 401). {hint}"
+    if r.status_code in (403, 404) and where != "dm":
+        return (f"The bot can't post in channel {where} (HTTP {r.status_code}). Check the channel ID is right "
+                "and the bot's role can View Channel, Send Messages and Attach Files there.")
+    if where == "dm":
+        return (f"Couldn't DM you (HTTP {r.status_code}). Check the bot is in a server you're in "
+                "and DMs from that server's members are allowed.")
+    return f"Discord error HTTP {r.status_code}: {r.text[:300]}"
+
+
+def channel_for(target):
+    """'dm' -> your DM channel, otherwise the Discord channel ID itself."""
     global _dm_channel_id
-    if BOT_TOKEN and USER_ID:
-        headers = {"Authorization": f"Bot {BOT_TOKEN}"}
-        if _dm_channel_id is None:
-            r = requests.post("https://discord.com/api/v10/users/@me/channels",
-                              headers=headers, json={"recipient_id": USER_ID}, timeout=30)
-            if r.status_code == 401:
-                hint = ("That isn't a bot token: it should have two dots in it. You may have copied the "
-                        "Public Key, Application ID or Client Secret instead.") if BOT_TOKEN.count(".") != 2 \
-                    else "Discord rejected the token. Reset it on the Bot page and update the secret."
-                raise RuntimeError(f"Bot token rejected (HTTP 401). {hint} Token length: {len(BOT_TOKEN)} characters.")
-            if r.status_code != 200:
-                raise RuntimeError(f"Couldn't open a DM with user {USER_ID} (HTTP {r.status_code}): {r.text[:300]}\n"
-                                   "Check the bot is in a server you're in and your DMs from server members are on.")
-            _dm_channel_id = r.json()["id"]
-        return f"https://discord.com/api/v10/channels/{_dm_channel_id}/messages", headers
-    return WEBHOOK_URL, {}
+    if target.lower() != "dm":
+        return target
+    if _dm_channel_id is None:
+        r = requests.post(f"{API}/users/@me/channels", headers=auth(),
+                          json={"recipient_id": USER_ID}, timeout=30)
+        if r.status_code != 200:
+            raise RuntimeError(explain_discord_error(r, "dm"))
+        _dm_channel_id = r.json()["id"]
+    return _dm_channel_id
 
 
-def post_to_discord(video_path, clip):
-    caption = (f"🎬 **{clip['title']}**\n"
+def post_to_discord(video_path, clip, target):
+    caption = (f"🎬 **{clip['title']}**  ({clip['channel']})\n"
                f"Clipped by **{clip['clipper']}**  •  <{clip['url']}>\n"
                f"Ready for TikTok (1080×1920)")
     payload = {"content": caption, "allowed_mentions": {"parse": []}}
-    url, headers = discord_target()
+    url = f"{API}/channels/{channel_for(target)}/messages"
     with open(video_path, "rb") as f:
-        r = requests.post(url, headers=headers, data={"payload_json": json.dumps(payload)},
+        r = requests.post(url, headers=auth(), data={"payload_json": json.dumps(payload)},
                           files={"files[0]": (video_path.name, f, "video/mp4")}, timeout=300)
     if r.status_code == 413:  # still too large: at least send the link
         payload["content"] += "\n⚠️ Video was too large to upload."
-        r = requests.post(url, headers=headers, json=payload, timeout=60)
-    r.raise_for_status()
+        r = requests.post(url, headers=auth(), json=payload, timeout=60)
+    if not r.ok:
+        raise RuntimeError(explain_discord_error(r, target))
 
 
 # -------------------------------------------------------------------- main ---
 def load_seen():
-    return set(json.loads(STATE_FILE.read_text())) if STATE_FILE.exists() else None
+    if not STATE_FILE.exists():
+        return {}
+    data = json.loads(STATE_FILE.read_text())
+    if isinstance(data, list):                  # old single-creator format
+        return {"sonnyreeves": set(data)}
+    return {k: set(v) for k, v in data.items()}
 
 
 def save_seen(seen):
-    STATE_FILE.write_text(json.dumps(sorted(seen)))
+    STATE_FILE.write_text(json.dumps({k: sorted(v) for k, v in sorted(seen.items())}, indent=1))
 
 
-def process(clip):
+def process(clip, target):
     OUTPUT_DIR.mkdir(exist_ok=True)
     safe = "".join(ch if ch.isalnum() else "_" for ch in clip["title"])[:40].strip("_") or "clip"
-    final = OUTPUT_DIR / f"{safe}_{clip['id'][-8:]}.mp4"
+    final = OUTPUT_DIR / f"{clip['channel']}_{safe}_{clip['id'][-8:]}.mp4"
     with tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp) / "raw.mp4"
-        log(f"  downloading")
+        log("  downloading")
         download(clip["source"], raw)
-        log(f"  rendering 9:16")
-        render_vertical(raw, final)
+        log("  rendering 9:16")
+        render_vertical(raw, final, banner_for(clip["channel"]))
     log(f"  posting to Discord ({final.stat().st_size/1e6:.1f} MB)")
-    post_to_discord(final, clip)
+    post_to_discord(final, clip, target)
 
 
-def check_once(seen, backfill):
+def check_creator(channel, target, seen, backfill):
+    """Returns the number of clips that failed."""
     failures = 0
-    clips = fetch_latest_clips()
-    if seen is None:
-        # First run: don't flood Discord with every old clip.
-        seen = {c["id"] for c in clips[backfill:]}
-        log(f"First run: {len(clips)} existing clips found, sending the newest {min(backfill, len(clips))}.")
+    clips = fetch_latest_clips(channel)
+    if channel not in seen:
+        # New creator: don't flood the channel with every old clip.
+        seen[channel] = {c["id"] for c in clips[backfill:]}
+        log(f"[{channel}] new creator: {len(clips)} existing clips, sending the newest {min(backfill, len(clips))}")
         save_seen(seen)
     for clip in reversed(clips):          # oldest new clip first
-        if clip["id"] in seen:
+        if clip["id"] in seen[channel]:
             continue
-        log(f"New clip: {clip['title']!r} by {clip['clipper']}")
+        log(f"[{channel}] new clip: {clip['title']!r} by {clip['clipper']}")
         try:
-            process(clip)
-            seen.add(clip["id"])
+            process(clip, target)
+            seen[channel].add(clip["id"])
             save_seen(seen)
         except Exception as e:
             failures += 1
             log(f"  failed, will retry next check: {e}")
-            if os.environ.get("GITHUB_ACTIONS"):
-                msg = str(e).replace("%", "%25").replace("\r", "").replace("\n", "%0A")
-                print(f"::error title=Clip {clip['id']} failed::{msg}", flush=True)
-    if failures and ONCE:
-        sys.exit(1)   # red cross on GitHub so failures are visible
-    return seen
+            gh_error(f"{channel}: clip {clip['id']} failed", e)
+    return failures
+
+
+def check_all(creators, seen, backfill):
+    failures = 0
+    for channel, target in creators.items():
+        try:
+            failures += check_creator(channel, target, seen, backfill)
+        except Exception as e:
+            failures += 1
+            log(f"[{channel}] check failed: {e}")
+            gh_error(f"{channel}: check failed", e)
+    return failures
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--render-only", metavar="VIDEO", help="just render a local video to rendered/ and exit")
-    ap.add_argument("--once", action="store_true", help="check once and exit (for cron / Task Scheduler)")
-    ap.add_argument("--backfill", type=int, default=0, help="on first run, also send the newest N existing clips")
+    ap.add_argument("--creator", default=None, help="with --render-only: whose banner to use")
+    ap.add_argument("--once", action="store_true", help="check once and exit (used on GitHub)")
+    ap.add_argument("--backfill", type=int, default=0, help="for a newly added creator, also send the newest N clips")
     args = ap.parse_args()
-    global ONCE
-    ONCE = args.once
 
-    if not OVERLAY_PNG.exists():
-        sys.exit(f"Overlay not found: {OVERLAY_PNG}")
+    creators = load_creators()
 
     if args.render_only:
         OUTPUT_DIR.mkdir(exist_ok=True)
-        out = OUTPUT_DIR / (Path(args.render_only).stem + "_vertical.mp4")
-        render_vertical(Path(args.render_only), out)
+        who = (args.creator or next(iter(creators))).lower()
+        out = OUTPUT_DIR / (Path(args.render_only).stem + f"_{who}_vertical.mp4")
+        render_vertical(Path(args.render_only), out, banner_for(who))
         print(f"Saved {out} ({out.stat().st_size/1e6:.1f} MB)")
         return
 
-    if not (WEBHOOK_URL or (BOT_TOKEN and USER_ID)):
-        sys.exit("Set DISCORD_BOT_TOKEN and DISCORD_USER_ID (for DMs) or DISCORD_WEBHOOK_URL first (see README.md).")
+    if not BOT_TOKEN:
+        sys.exit("Set DISCORD_BOT_TOKEN first (see README.md).")
 
-    log(f"Watching kick.com/{CHANNEL} for new clips every {POLL_MINUTES:g} min")
+    log(f"Watching {', '.join(creators)}")
     seen = load_seen()
     while True:
-        try:
-            seen = check_once(seen, args.backfill)
-        except Exception as e:
-            log(f"Check failed: {e}")
-            if args.once:
-                sys.exit(1)   # shows as a failed run on GitHub
+        failures = check_all(creators, seen, args.backfill)
         if args.once:
-            break
+            sys.exit(1 if failures else 0)   # red cross on GitHub if anything failed
         time.sleep(POLL_MINUTES * 60)
 
 
