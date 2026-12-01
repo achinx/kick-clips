@@ -58,6 +58,7 @@ WATERMARK_PNG = HERE / "watermark.png"     # optional: centred just above the ba
 WATERMARK_WIDTH = 90                       # px
 WATERMARK_OPACITY = 0.20                   # 20%
 WATERMARK_GAP = 12                         # px between watermark and the top of the banner bar
+SHOW_LIVE_STATUS = True                    # 🟢/🔴 in front of each creator's channel name
 BOTTOM_SAFE = 380                          # keep banner above TikTok's caption/buttons area
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -120,6 +121,12 @@ def fetch_latest_clips(channel):
             "channel": channel,
         })
     return [c for c in out if c["id"] and c["source"]]
+
+
+def fetch_is_live(channel):
+    data = http_get_json(f"https://kick.com/api/v2/channels/{channel}", f"https://kick.com/{channel}")
+    ls = data.get("livestream")
+    return bool(ls) and bool(ls.get("is_live", True))
 
 
 # ----------------------------------------------------------------- banners ---
@@ -261,10 +268,20 @@ def explain_discord_error(r, where):
 
 
 _name_cache = None
+LIVE_EMOJI, OFFLINE_EMOJI = "🟢", "🔴"
+
+
+def base_name(name):
+    """'🟢sonny-reeves' / '🔴sonny-reeves' / 'sonny-reeves' -> 'sonny-reeves'."""
+    n = name.lstrip("#").strip().lower()
+    while n and (n[0] in LIVE_EMOJI + OFFLINE_EMOJI + "・|-_ " or n[0] == "\ufe0f"):
+        n = n[1:]
+    return n
 
 
 def find_channel_by_name(name):
-    """'#dg-decor' -> that channel's ID, searching every server the bot is in."""
+    """'#dg-decor' -> (channel ID, current name), searching every server the bot is in.
+    The live/offline emoji in front of a name is ignored."""
     global _name_cache
     if _name_cache is None:
         _name_cache = {}
@@ -276,19 +293,40 @@ def find_channel_by_name(name):
             if rc.ok:
                 for ch in rc.json():
                     if ch.get("type") in (0, 5):          # text / announcement channels
-                        _name_cache.setdefault(ch["name"].lower(), ch["id"])
-    key = name.lstrip("#").strip().lower()
+                        _name_cache.setdefault(base_name(ch["name"]), [ch["id"], ch["name"]])
+    key = base_name(name)
     if key not in _name_cache:
         raise RuntimeError(f"No channel called #{key} in any server the bot is in. "
                            f"Channels it can see: {', '.join(sorted(_name_cache)) or 'none'}")
     return _name_cache[key]
 
 
+def set_live_emoji(target, live):
+    """Rename '#sonny-reeves' to '🟢sonny-reeves' (live) or '🔴sonny-reeves' (offline).
+    Only renames when the status changed (Discord allows 2 renames per 10 min per channel)."""
+    entry = find_channel_by_name(target)
+    ch_id, current = entry
+    wanted = (LIVE_EMOJI if live else OFFLINE_EMOJI) + base_name(target)
+    if current == wanted:
+        return False
+    r = requests.patch(f"{API}/channels/{ch_id}", headers=auth(), json={"name": wanted}, timeout=30)
+    if r.status_code == 429:
+        log(f"  Discord rate limit on renaming #{current}, will try again next run")
+        return False
+    if r.status_code == 403:
+        raise RuntimeError(f"The bot isn't allowed to rename #{current}. Give the ChinxClips role "
+                           "'Manage Channels' (or re-invite it with the new link in README.md).")
+    if not r.ok:
+        raise RuntimeError(explain_discord_error(r, ch_id))
+    entry[1] = r.json().get("name", wanted)
+    return True
+
+
 def channel_for(target):
     """'dm' -> your DM channel, '#name' -> channel found by name, otherwise a channel ID."""
     global _dm_channel_id
     if target.startswith("#"):
-        return find_channel_by_name(target)
+        return find_channel_by_name(target)[0]
     if target.lower() != "dm":
         return target
     if _dm_channel_id is None:
@@ -371,6 +409,15 @@ def check_creator(channel, target, seen, backfill):
 def check_all(creators, seen, backfill):
     failures = 0
     for channel, target in creators.items():
+        if SHOW_LIVE_STATUS and target.startswith("#"):
+            try:
+                live = fetch_is_live(channel)
+                if set_live_emoji(target, live):
+                    log(f"[{channel}] is now {'LIVE' if live else 'offline'}: channel renamed")
+            except Exception as e:
+                failures += 1
+                log(f"[{channel}] live status update failed: {e}")
+                gh_error(f"{channel}: live status failed", e)
         try:
             failures += check_creator(channel, target, seen, backfill)
         except Exception as e:
