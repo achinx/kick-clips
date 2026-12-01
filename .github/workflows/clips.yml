@@ -2,7 +2,7 @@ name: Kick clips to Discord
 
 on:
   schedule:
-    - cron: "*/5 * * * *"   # every 5 min (GitHub may delay runs at busy times)
+    - cron: "*/10 * * * *"  # start a new run every 10 min (GitHub may delay these)
   workflow_dispatch:         # lets you press "Run workflow" to test
 
 permissions:
@@ -10,12 +10,12 @@ permissions:
 
 concurrency:
   group: kick-clips
-  cancel-in-progress: false
+  cancel-in-progress: false  # the next run waits for this one, so one is always checking
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -29,16 +29,28 @@ jobs:
           which ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
           pip install -q -r requirements.txt
 
-      - name: Check for new clips
+      - name: Check every 2 minutes for about 20 minutes
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
-        run: python kick_clips_to_discord.py --once --backfill 1
-
-      - name: Remember sent clips
-        if: always()
+          CHECK_EVERY: 120     # seconds between checks
+          RUN_FOR: 1200        # seconds this run keeps checking
         run: |
-          [ -f seen_clips.json ] || exit 0
           git config user.name "clip-bot"
           git config user.email "clip-bot@users.noreply.github.com"
-          git add seen_clips.json
-          git diff --cached --quiet || (git commit -m "Update sent clips" && git push)
+          failed=0
+          while true; do
+            started=$SECONDS
+            python kick_clips_to_discord.py --once --backfill 1 || failed=1
+            # save which clips were sent, so the next run doesn't resend them
+            if [ -f seen_clips.json ]; then
+              git add seen_clips.json
+              if ! git diff --cached --quiet; then
+                git commit -q -m "Update sent clips"
+                git pull -q --rebase && git push -q || echo "::warning::Couldn't save sent clips this time"
+              fi
+            fi
+            [ $SECONDS -ge $RUN_FOR ] && break
+            wait=$(( CHECK_EVERY - (SECONDS - started) ))
+            [ $wait -gt 0 ] && sleep $wait
+          done
+          exit $failed
