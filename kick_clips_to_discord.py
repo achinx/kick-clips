@@ -60,6 +60,8 @@ WATERMARK_OPACITY = 0.20                   # 20%
 WATERMARK_GAP = 12                         # px between watermark and the top of the banner bar
 SPLIT_TOP = 720                            # split-screen: height of the facecam section (px); footage gets the rest
 FACECAM_EDGE_RATIO = 2.0                   # how sharp the facecam border must be (higher = stricter)
+SMALL_SIZE = (720, 1280)                   # used when a clip must be squeezed hard to fit Discord
+SMALL_BELOW_KBPS = 900                     # switch to SMALL_SIZE below this video bitrate
 SHOW_LIVE_STATUS = True                    # 🟢/🔴 in front of each creator's channel name
 BOTTOM_SAFE = 380                          # keep banner above TikTok's caption/buttons area
 
@@ -341,14 +343,16 @@ def render_vertical(src, dest, banner, max_mb=MAX_UPLOAD_MB, layout=None):
         filters += (f"[b2];[2:v]scale={WATERMARK_WIDTH}:-1,format=rgba,"
                     f"colorchannelmixer=aa={WATERMARK_OPACITY}[wm];"
                     f"[b2][wm]overlay=(W-w)/2:{wy}")
-    filters += ",format=yuv420p,fps=30[v]"
+    def finish(size):
+        scale = f",scale={size[0]}:{size[1]}:flags=lanczos" if size != (W, H) else ""
+        return filters + scale + ",format=yuv420p,fps=30[v]"
 
-    def encode(extra):
+    def encode(extra, size=(W, H), audio_kbps=128):
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-loop", "1", "-i", str(banner),
                *(["-loop", "1", "-i", str(WATERMARK_PNG)] if use_wm else []),
-               "-filter_complex", filters, "-map", "[v]"]
+               "-filter_complex", finish(size), "-map", "[v]"]
         if has_audio:
-            cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "128k"]
+            cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", f"{audio_kbps}k"]
         cmd += ["-c:v", "libx264", "-preset", "veryfast", *extra,
                 "-t", f"{duration:.3f}", "-movflags", "+faststart", str(dest)]
         run(cmd)
@@ -357,9 +361,21 @@ def render_vertical(src, dest, banner, max_mb=MAX_UPLOAD_MB, layout=None):
 
     limit = max_mb * 1024 * 1024 * 0.95
     if dest.stat().st_size > limit:
-        kbps = max(int(limit * 8 / duration / 1000) - (128 if has_audio else 0), 300)
-        log(f"  {dest.stat().st_size/1e6:.1f} MB is over the limit, re-encoding at {kbps} kbps")
-        encode(["-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps*2}k"])
+        # Too big for Discord. When the bitrate has to drop a lot, 720x1280 with
+        # enough data looks much sharper than 1080x1920 starved of data.
+        audio = 96 if has_audio else 0
+        kbps = max(int(limit * 8 / duration / 1000) - audio, 250)
+        size = SMALL_SIZE if kbps < SMALL_BELOW_KBPS else (W, H)
+        log(f"  {dest.stat().st_size/1e6:.1f} MB is over the limit, re-encoding at {kbps} kbps, "
+            f"{size[0]}x{size[1]}")
+        for attempt in range(3):
+            # two-pass-like accuracy without the time cost: slower preset, tight rate control
+            encode(["-preset", "medium", "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.2)}k",
+                    "-bufsize", f"{kbps * 2}k", "-tune", "film"], size=size, audio_kbps=audio or 96)
+            if dest.stat().st_size <= max_mb * 1024 * 1024:
+                break
+            kbps = int(kbps * 0.85)
+            log(f"  still {dest.stat().st_size/1e6:.1f} MB, trying {kbps} kbps")
     return dest
 
 
