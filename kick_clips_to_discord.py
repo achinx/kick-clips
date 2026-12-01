@@ -63,6 +63,8 @@ FACECAM_EDGE_RATIO = 2.0                   # how sharp the facecam border must b
 SMALL_SIZE = (720, 1280)                   # used when a clip must be squeezed hard to fit Discord
 SMALL_BELOW_KBPS = 900                     # switch to SMALL_SIZE below this video bitrate
 REQUEST_CLIPS_PER_PASS = 3                 # one-off batches send this many per 2-minute pass
+SEND_TEXT = False                          # title / clipped-by text with each video
+SEND_CAPTION = False                       # separate TikTok caption message after each video
 SHOW_LIVE_STATUS = True                    # 🟢/🔴 in front of each creator's channel name
 BOTTOM_SAFE = 380                          # keep banner above TikTok's caption/buttons area
 
@@ -516,26 +518,28 @@ def tiktok_caption(clip):
 
 
 def post_to_discord(video_path, clip, target):
-    caption = (clip.get("heading", "") +
-               f"🎬 **{clip['title']}**  ({clip['channel']})\n"
-               f"Clipped by **{clip['clipper']}**  •  <{clip['url']}>\n"
-               f"Ready for TikTok (1080×1920)")
-    payload = {"content": caption, "allowed_mentions": {"parse": []}}
+    """Sends just the video: no text, no caption message."""
     url = f"{API}/channels/{channel_for(target)}/messages"
+    payload = {"content": clip.get("heading", "").strip() if SEND_TEXT else "",
+               "allowed_mentions": {"parse": []}}
+    if SEND_TEXT:
+        payload["content"] += (f"\n🎬 **{clip['title']}**  ({clip['channel']})\n"
+                               f"Clipped by **{clip['clipper']}**  •  <{clip['url']}>")
     with open(video_path, "rb") as f:
         r = requests.post(url, headers=auth(), data={"payload_json": json.dumps(payload)},
                           files={"files[0]": (video_path.name, f, "video/mp4")}, timeout=300)
     if r.status_code == 413:  # still too large: at least send the link
-        payload["content"] += "\n⚠️ Video was too large to upload."
-        r = requests.post(url, headers=auth(), json=payload, timeout=60)
+        r = requests.post(url, headers=auth(), timeout=60,
+                          json={"content": f"⚠️ Clip too large to upload: <{clip['url']}>",
+                                "allowed_mentions": {"parse": []}})
     if not r.ok:
         raise RuntimeError(explain_discord_error(r, target))
-    # Second message: just the TikTok caption, so "Copy Text" copies only that.
-    try:
-        requests.post(url, headers=auth(), timeout=30,
-                      json={"content": tiktok_caption(clip), "allowed_mentions": {"parse": []}})
-    except Exception as e:
-        log(f"  couldn't send the caption message: {e}")
+    if SEND_CAPTION:
+        try:
+            requests.post(url, headers=auth(), timeout=30,
+                          json={"content": tiktok_caption(clip), "allowed_mentions": {"parse": []}})
+        except Exception as e:
+            log(f"  couldn't send the caption message: {e}")
 
 
 # -------------------------------------------------------------------- main ---
