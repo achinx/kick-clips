@@ -58,6 +58,8 @@ WATERMARK_PNG = HERE / "watermark.png"     # optional: centred just above the ba
 WATERMARK_WIDTH = 90                       # px
 WATERMARK_OPACITY = 0.20                   # 20%
 WATERMARK_GAP = 12                         # px between watermark and the top of the banner bar
+SPLIT_TOP = 720                            # split-screen: height of the facecam section (px); footage gets the rest
+FACECAM_EDGE_RATIO = 2.0                   # how sharp the facecam border must be (higher = stricter)
 SHOW_LIVE_STATUS = True                    # 🟢/🔴 in front of each creator's channel name
 BOTTOM_SAFE = 380                          # keep banner above TikTok's caption/buttons area
 
@@ -83,7 +85,20 @@ def load_creators():
     if not CREATORS_FILE.exists():
         sys.exit("creators.json not found.")
     raw = json.loads(CREATORS_FILE.read_text())
-    return {k.strip().lower(): str(v).strip() for k, v in raw.items() if not k.startswith("_")}
+    targets = {}
+    for k, v in raw.items():
+        if k.startswith("_"):
+            continue
+        name = k.strip().lower()
+        if isinstance(v, dict):                 # {"channel": "#x", "facecam": {...}, "main": {...}}
+            targets[name] = str(v.get("channel", "dm")).strip()
+            LAYOUTS[name] = {"facecam": v.get("facecam"), "main": v.get("main")}
+        else:
+            targets[name] = str(v).strip()
+    return targets
+
+
+LAYOUTS = {}   # creator -> {"facecam": {x,y,w,h}, "main": {x,y,w,h}}  (fractions of the frame, 0-1)
 
 
 # ------------------------------------------------------------- Kick lookup ---
@@ -187,14 +202,91 @@ def download(source, dest):
          "-i", source, "-c", "copy", "-bsf:a", "aac_adtstoasc", str(dest)])
 
 
-def render_vertical(src, dest, banner, max_mb=MAX_UPLOAD_MB):
+def crop_px(region, sw, sh):
+    """{x,y,w,h} as fractions of the frame -> ffmpeg crop=w:h:x:y in pixels."""
+    x, y = float(region["x"]), float(region["y"])
+    w, h = float(region["w"]), float(region["h"])
+    cw, ch = int(sw * w) // 2 * 2, int(sh * h) // 2 * 2
+    return f"crop={cw}:{ch}:{int(sw * x)}:{int(sh * y)}"
+
+
+def facecam_present(src, region, duration, samples=6):
+    """True if the clip shows a facecam box at `region` (fractions of the frame).
+    A facecam overlay has a hard edge: pixels just inside its border look very
+    different from pixels just outside. In a plain full-screen shot they don't.
+    Checks a few frames and needs most of them to agree."""
+    import numpy as np
+    from PIL import Image
+    x0, y0 = float(region["x"]), float(region["y"])
+    x1, y1 = x0 + float(region["w"]), y0 + float(region["h"])
+    hits = checked = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        for i in range(samples):
+            t = duration * (i + 0.5) / samples
+            png = Path(tmp) / f"f{i}.png"
+            try:
+                run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t:.2f}", "-i", str(src),
+                     "-frames:v", "1", "-vf", "scale=640:-2", str(png)])
+                a = np.asarray(Image.open(png).convert("RGB"), dtype=np.float32)
+            except Exception:
+                continue
+            h, w, _ = a.shape
+            L, R, T, B = int(x0 * w), int(x1 * w), int(y0 * h), int(y1 * h)
+            edge, base = [], []
+            o, far, slack = 2, 6, 8           # px: across the border / gap / position tolerance
+
+            def best(get):                    # strongest border within +-slack px of where it should be
+                return max(get(d) for d in range(-slack, slack + 1))
+
+            def usual(get):                   # typical change between nearby lines, inside and outside
+                return float(np.median([get(sign * (far + slack + 4 * k))
+                                        for sign in (1, -1) for k in range(5)]))
+
+            def col_diff(x, rows):
+                x = min(max(x, o), w - o - 1)
+                return np.abs(a[rows, x + o] - a[rows, x - o]).mean()
+
+            def row_diff(y, cols):
+                y = min(max(y, o), h - o - 1)
+                return np.abs(a[y + o, cols] - a[y - o, cols]).mean()
+
+            rows, cols = slice(T, B), slice(L, R)
+            if L > far + slack:       # left side of the box
+                edge.append(best(lambda d: col_diff(L + d, rows)))
+                base.append(usual(lambda d: col_diff(L + d, rows)))
+            if R < w - far - slack:   # right side
+                edge.append(best(lambda d: col_diff(R + d, rows)))
+                base.append(usual(lambda d: col_diff(R + d, rows)))
+            if T > far + slack:       # top
+                edge.append(best(lambda d: row_diff(T + d, cols)))
+                base.append(usual(lambda d: row_diff(T + d, cols)))
+            if B < h - far - slack:   # bottom
+                edge.append(best(lambda d: row_diff(B + d, cols)))
+                base.append(usual(lambda d: row_diff(B + d, cols)))
+            if not edge:
+                continue
+            checked += 1
+            if np.mean(edge) > FACECAM_EDGE_RATIO * np.mean(base) + 6:
+                hits += 1
+    return checked > 0 and hits >= max(2, round(checked * 0.6))
+
+
+def render_vertical(src, dest, banner, max_mb=MAX_UPLOAD_MB, layout=None):
     from PIL import Image
     sw, sh, duration, has_audio = probe(src)
+    split = False
+    if layout and layout.get("facecam"):
+        split = facecam_present(src, layout["facecam"], duration)
+        log(f"  facecam {'found: split-screen layout' if split else 'not on screen: normal layout'}")
 
-    scale = min(W / sw, H / sh) * CLIP_ZOOM
-    zw, zh = int(sw * scale) // 2 * 2, int(sh * scale) // 2 * 2   # zoomed size
-    fw, fh = min(zw, W), min(zh, H)                                 # visible size after trimming
-    fy = (H - fh) // 2
+    if split:
+        # Facecam on top, banner under it, gameplay/screen filling the bottom.
+        fy, fh = 0, SPLIT_TOP
+    else:
+        scale = min(W / sw, H / sh) * CLIP_ZOOM
+        zw, zh = int(sw * scale) // 2 * 2, int(sh * scale) // 2 * 2   # zoomed size
+        fw, fh = min(zw, W), min(zh, H)                                 # visible size after trimming
+        fy = (H - fh) // 2
 
     ov_img = Image.open(banner).convert("RGBA")
     ow, oh_src = ov_img.size
@@ -204,22 +296,36 @@ def render_vertical(src, dest, banner, max_mb=MAX_UPLOAD_MB):
     bar_top_src = next((y for y in range(oh_src)
                         if sum(alpha.getpixel((x, y)) > 128 for x in range(0, ow, 4)) > ow // 4 * 0.9), 0)
     bar_top = round(bar_top_src * OVERLAY_WIDTH / ow)
-    oy = fy + fh - oh if BANNER_OVER_CLIP else fy + fh - bar_top + GAP_BELOW_CLIP
-    oy = min(oy, H - BOTTOM_SAFE - oh)
+    oy = fy + fh - oh if (BANNER_OVER_CLIP or split) else fy + fh - bar_top + GAP_BELOW_CLIP
+    if not split:
+        oy = min(oy, H - BOTTOM_SAFE - oh)
 
     use_wm = WATERMARK_PNG.exists()
     if use_wm:
         wmw, wmh_src = Image.open(WATERMARK_PNG).size
         wy = oy + bar_top - WATERMARK_GAP - round(wmh_src * WATERMARK_WIDTH / wmw)
 
-    filters = (
-        f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
-        f"scale={W//4}:{H//4},boxblur=12:3,scale={W}:{H},eq=brightness=-0.08:saturation=1.1[bg];"
-        f"[0:v]scale={zw}:{zh},crop={fw}:{fh}[fg];"
-        f"[1:v]scale={OVERLAY_WIDTH}:-1[ov];"
-        f"[bg][fg]overlay=(W-w)/2:{fy}[base];"
-        f"[base][ov]overlay=(W-w)/2:{oy}"
-    )
+    if split:
+        bottom = H - SPLIT_TOP
+        main_crop = crop_px(layout["main"], sw, sh) + "," if layout.get("main") else ""
+        filters = (
+            f"[0:v]split[a][b];"
+            f"[a]{crop_px(layout['facecam'], sw, sh)},"
+            f"scale={W}:{SPLIT_TOP}:force_original_aspect_ratio=increase,crop={W}:{SPLIT_TOP},setsar=1[top];"
+            f"[b]{main_crop}scale={W}:{bottom}:force_original_aspect_ratio=increase,crop={W}:{bottom},setsar=1[bot];"
+            f"[top][bot]vstack[base];"
+            f"[1:v]scale={OVERLAY_WIDTH}:-1[ov];"
+            f"[base][ov]overlay=(W-w)/2:{oy}"
+        )
+    else:
+        filters = (
+            f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
+            f"scale={W//4}:{H//4},boxblur=12:3,scale={W}:{H},eq=brightness=-0.08:saturation=1.1[bg];"
+            f"[0:v]scale={zw}:{zh},crop={fw}:{fh}[fg];"
+            f"[1:v]scale={OVERLAY_WIDTH}:-1[ov];"
+            f"[bg][fg]overlay=(W-w)/2:{fy}[base];"
+            f"[base][ov]overlay=(W-w)/2:{oy}"
+        )
     if use_wm:
         filters += (f"[b2];[2:v]scale={WATERMARK_WIDTH}:-1,format=rgba,"
                     f"colorchannelmixer=aa={WATERMARK_OPACITY}[wm];"
@@ -385,7 +491,7 @@ def process(clip, target):
         log("  downloading")
         download(clip["source"], raw)
         log("  rendering 9:16")
-        render_vertical(raw, final, banner_for(clip["channel"]))
+        render_vertical(raw, final, banner_for(clip["channel"]), layout=LAYOUTS.get(clip["channel"]))
     log(f"  posting to Discord ({final.stat().st_size/1e6:.1f} MB)")
     post_to_discord(final, clip, target)
 
@@ -458,7 +564,7 @@ def main():
         OUTPUT_DIR.mkdir(exist_ok=True)
         who = (args.creator or next(iter(creators))).lower()
         out = OUTPUT_DIR / (Path(args.render_only).stem + f"_{who}_vertical.mp4")
-        render_vertical(Path(args.render_only), out, banner_for(who))
+        render_vertical(Path(args.render_only), out, banner_for(who), layout=LAYOUTS.get(who))
         print(f"Saved {out} ({out.stat().st_size/1e6:.1f} MB)")
         return
 
