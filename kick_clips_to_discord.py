@@ -119,6 +119,7 @@ def fetch_latest_clips(channel):
             "clipper": ((c.get("creator") or {}).get("username")) or "someone",
             "url": f"https://kick.com/{channel}/clips/{c.get('id')}",
             "channel": channel,
+            "created_at": c.get("created_at"),
         })
     return [c for c in out if c["id"] and c["source"]]
 
@@ -355,17 +356,24 @@ def post_to_discord(video_path, clip, target):
 
 
 # -------------------------------------------------------------------- main ---
+BASELINE = {}   # {"before": ISO time}: for creators with no saved list, clips older than this count as sent
+
+
 def load_seen():
     if not STATE_FILE.exists():
         return {}
     data = json.loads(STATE_FILE.read_text())
     if isinstance(data, list):                  # old single-creator format
         return {"sonnyreeves": set(data)}
-    return {k: set(v) for k, v in data.items()}
+    BASELINE.update(data.get("_baseline", {}))
+    return {k: set(v) for k, v in data.items() if not k.startswith("_")}
 
 
 def save_seen(seen):
-    STATE_FILE.write_text(json.dumps({k: sorted(v) for k, v in sorted(seen.items())}, indent=1))
+    out = {k: sorted(v) for k, v in sorted(seen.items())}
+    if BASELINE:
+        out["_baseline"] = BASELINE
+    STATE_FILE.write_text(json.dumps(out, indent=1))
 
 
 def process(clip, target):
@@ -387,9 +395,18 @@ def check_creator(channel, target, seen, backfill):
     failures = 0
     clips = fetch_latest_clips(channel)
     if channel not in seen:
-        # New creator: don't flood the channel with every old clip.
-        seen[channel] = {c["id"] for c in clips[backfill:]}
-        log(f"[{channel}] new creator: {len(clips)} existing clips, sending the newest {min(backfill, len(clips))}")
+        baseline = BASELINE.get(channel) or BASELINE.get("before")
+        if baseline and clips and all(c.get("created_at") for c in clips):
+            # Treat everything made before the baseline time as already sent.
+            from datetime import datetime
+            cutoff = datetime.fromisoformat(baseline.replace("Z", "+00:00"))
+            seen[channel] = {c["id"] for c in clips
+                             if datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")) < cutoff}
+            log(f"[{channel}] synced: {len(seen[channel])} clips before {baseline} marked as sent")
+        else:
+            # New creator: don't flood the channel with every old clip.
+            seen[channel] = {c["id"] for c in clips[backfill:]}
+            log(f"[{channel}] new creator: {len(clips)} existing clips, sending the newest {min(backfill, len(clips))}")
         save_seen(seen)
     for clip in reversed(clips):          # oldest new clip first
         if clip["id"] in seen[channel]:
