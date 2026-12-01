@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write            # to save which clips were already sent
+  actions: write             # to start the next run when this one finishes
 
 concurrency:
   group: kick-clips
@@ -15,7 +16,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 120   # room to catch up if lots of clips arrive at once
     steps:
       - uses: actions/checkout@v4
 
@@ -54,3 +55,9 @@ jobs:
             [ $wait -gt 0 ] && sleep $wait
           done
           exit $failed
+
+      - name: Start the next run (keeps checking non-stop)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run clips.yml --ref "${{ github.ref_name }}"
