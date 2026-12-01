@@ -92,7 +92,7 @@ def load_creators():
         name = k.strip().lower()
         if isinstance(v, dict):                 # {"channel": "#x", "facecam": {...}, "main": {...}}
             targets[name] = str(v.get("channel", "dm")).strip()
-            LAYOUTS[name] = {"facecam": v.get("facecam"), "main": v.get("main")}
+            LAYOUTS[name] = {"facecam": v.get("facecam"), "main": v.get("main"), "hashtags": v.get("hashtags")}
         else:
             targets[name] = str(v).strip()
     return targets
@@ -132,6 +132,7 @@ def fetch_latest_clips(channel):
             "title": (c.get("title") or "Kick clip").strip(),
             "source": c.get("video_url") or c.get("clip_url"),
             "clipper": ((c.get("creator") or {}).get("username")) or "someone",
+            "streamer": ((c.get("channel") or {}).get("username")) or channel,
             "url": f"https://kick.com/{channel}/clips/{c.get('id')}",
             "channel": channel,
             "created_at": c.get("created_at"),
@@ -445,6 +446,48 @@ def channel_for(target):
     return _dm_channel_id
 
 
+# ------------------------------------------------------------ TikTok text ---
+GENERIC_HOOKS = [
+    "{name} couldn't believe this 😳",
+    "Chat went CRAZY after {name} did this 😭",
+    "{name} wasn't ready for this 💀",
+    "Nobody expected {name} to say this 😂",
+    "{name} lost it over this 😭",
+    "This {name} moment is UNREAL 😳",
+    "Wait for it… {name} 💀",
+    "{name} did NOT see this coming 😱",
+]
+DEFAULT_TAGS = ["kick", "kickstreamer", "kickclips", "streamer", "fyp", "foryou", "viral", "uk"]
+
+
+def looks_like_junk(title):
+    """Viewer clip titles are often 'hhh', 'clipppppp', 'w naz'. Those make bad hooks."""
+    t = "".join(ch for ch in title.lower() if ch.isalpha() or ch == " ").strip()
+    letters = t.replace(" ", "")
+    words = [w for w in t.split() if len(w) >= 3]
+    return (len(letters) < 8 or len(words) < 2 or len(set(letters)) < len(letters) * 0.35
+            or t in {"clip", "kick clip", "untitled"})
+
+
+def tiktok_caption(clip):
+    name = clip.get("streamer") or clip["channel"]
+    title = " ".join(clip["title"].split())
+    if looks_like_junk(title):
+        # Same clip always gets the same hook, different clips get different ones.
+        import zlib
+        hook = GENERIC_HOOKS[zlib.crc32(clip["id"].encode()) % len(GENERIC_HOOKS)].format(name=name)
+    else:
+        hook = title[0].upper() + title[1:]
+        if name.lower() not in hook.lower().replace(" ", ""):
+            hook = f"{name}: {hook}"
+        if not any(ord(ch) > 0x2000 for ch in hook):        # no emoji yet
+            hook += " 😳"
+    tags = [clip["channel"].lower()] + [t for t in DEFAULT_TAGS if t != clip["channel"].lower()]
+    extra = LAYOUTS.get(clip["channel"], {}).get("hashtags") or []
+    tags = list(dict.fromkeys([t.lstrip("#").lower() for t in extra] + tags))
+    return f"{hook}\n\nFollow {name} on kick.com/{clip['channel']} 🔴\n\n" + " ".join("#" + t for t in tags)
+
+
 def post_to_discord(video_path, clip, target):
     caption = (f"🎬 **{clip['title']}**  ({clip['channel']})\n"
                f"Clipped by **{clip['clipper']}**  •  <{clip['url']}>\n"
@@ -459,6 +502,12 @@ def post_to_discord(video_path, clip, target):
         r = requests.post(url, headers=auth(), json=payload, timeout=60)
     if not r.ok:
         raise RuntimeError(explain_discord_error(r, target))
+    # Second message: just the TikTok caption, so "Copy Text" copies only that.
+    try:
+        requests.post(url, headers=auth(), timeout=30,
+                      json={"content": tiktok_caption(clip), "allowed_mentions": {"parse": []}})
+    except Exception as e:
+        log(f"  couldn't send the caption message: {e}")
 
 
 # -------------------------------------------------------------------- main ---
