@@ -49,7 +49,7 @@ CLIP_ZOOM = 1.25                           # zoom the clip in a little (sides ge
 BANNER_OVER_CLIP = True                    # banner sits over the bottom of the clip (its bottom edge = clip's bottom edge)
 GAP_BELOW_CLIP = 0                         # only used when BANNER_OVER_CLIP is False
 WATERMARK_PNG = HERE / "watermark.png"     # optional: centred just above the banner
-WATERMARK_WIDTH = 120                      # px
+WATERMARK_WIDTH = 90                       # px
 WATERMARK_OPACITY = 0.20                   # 20%
 WATERMARK_GAP = 12                         # px between watermark and the top of the banner bar
 BOTTOM_SAFE = 380                          # keep banner above TikTok's caption/buttons area
