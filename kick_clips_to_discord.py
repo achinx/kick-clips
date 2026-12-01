@@ -56,6 +56,9 @@ BROWSER_HEADERS = {
 }
 
 
+ONCE = False
+
+
 def log(msg):
     print(time.strftime("[%Y-%m-%d %H:%M:%S]"), msg, flush=True)
 
@@ -224,6 +227,7 @@ def process(clip):
 
 
 def check_once(seen, backfill):
+    failures = 0
     clips = fetch_latest_clips()
     if seen is None:
         # First run: don't flood Discord with every old clip.
@@ -239,7 +243,13 @@ def check_once(seen, backfill):
             seen.add(clip["id"])
             save_seen(seen)
         except Exception as e:
+            failures += 1
             log(f"  failed, will retry next check: {e}")
+            if os.environ.get("GITHUB_ACTIONS"):
+                msg = str(e).replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+                print(f"::error title=Clip {clip['id']} failed::{msg}", flush=True)
+    if failures and ONCE:
+        sys.exit(1)   # red cross on GitHub so failures are visible
     return seen
 
 
@@ -249,6 +259,8 @@ def main():
     ap.add_argument("--once", action="store_true", help="check once and exit (for cron / Task Scheduler)")
     ap.add_argument("--backfill", type=int, default=0, help="on first run, also send the newest N existing clips")
     args = ap.parse_args()
+    global ONCE
+    ONCE = args.once
 
     if not OVERLAY_PNG.exists():
         sys.exit(f"Overlay not found: {OVERLAY_PNG}")
