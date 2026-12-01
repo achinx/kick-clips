@@ -260,9 +260,35 @@ def explain_discord_error(r, where):
     return f"Discord error HTTP {r.status_code}: {r.text[:300]}"
 
 
+_name_cache = None
+
+
+def find_channel_by_name(name):
+    """'#dg-decor' -> that channel's ID, searching every server the bot is in."""
+    global _name_cache
+    if _name_cache is None:
+        _name_cache = {}
+        r = requests.get(f"{API}/users/@me/guilds", headers=auth(), timeout=30)
+        if not r.ok:
+            raise RuntimeError(explain_discord_error(r, "guilds"))
+        for g in r.json():
+            rc = requests.get(f"{API}/guilds/{g['id']}/channels", headers=auth(), timeout=30)
+            if rc.ok:
+                for ch in rc.json():
+                    if ch.get("type") in (0, 5):          # text / announcement channels
+                        _name_cache.setdefault(ch["name"].lower(), ch["id"])
+    key = name.lstrip("#").strip().lower()
+    if key not in _name_cache:
+        raise RuntimeError(f"No channel called #{key} in any server the bot is in. "
+                           f"Channels it can see: {', '.join(sorted(_name_cache)) or 'none'}")
+    return _name_cache[key]
+
+
 def channel_for(target):
-    """'dm' -> your DM channel, otherwise the Discord channel ID itself."""
+    """'dm' -> your DM channel, '#name' -> channel found by name, otherwise a channel ID."""
     global _dm_channel_id
+    if target.startswith("#"):
+        return find_channel_by_name(target)
     if target.lower() != "dm":
         return target
     if _dm_channel_id is None:
