@@ -120,11 +120,20 @@ def http_get_json(url, referer):
     return r.json()
 
 
-def fetch_latest_clips(channel):
-    """Newest clips first. Same (unofficial) endpoint kick.com's own clips page uses."""
-    data = http_get_json(f"https://kick.com/api/v2/channels/{channel}/clips?sort=date&time=all",
-                         f"https://kick.com/{channel}/clips")
-    clips = data.get("clips", data if isinstance(data, list) else [])
+def fetch_latest_clips(channel, sort="date", period="all", want=20):
+    """Newest clips first (or most viewed with sort="view"). Same (unofficial)
+    endpoint kick.com's own clips page uses."""
+    clips, cursor = [], None
+    for _ in range(5):
+        url = f"https://kick.com/api/v2/channels/{channel}/clips?sort={sort}&time={period}"
+        if cursor:
+            url += f"&cursor={cursor}"
+        data = http_get_json(url, f"https://kick.com/{channel}/clips")
+        page = data.get("clips", data if isinstance(data, list) else [])
+        clips += page
+        cursor = data.get("nextCursor") if isinstance(data, dict) else None
+        if len(clips) >= want or not cursor or not page:
+            break
     out = []
     for c in clips:
         out.append({
@@ -136,6 +145,7 @@ def fetch_latest_clips(channel):
             "url": f"https://kick.com/{channel}/clips/{c.get('id')}",
             "channel": channel,
             "created_at": c.get("created_at"),
+            "views": c.get("view_count") if c.get("view_count") is not None else c.get("views"),
         })
     return [c for c in out if c["id"] and c["source"]]
 
@@ -489,7 +499,8 @@ def tiktok_caption(clip):
 
 
 def post_to_discord(video_path, clip, target):
-    caption = (f"🎬 **{clip['title']}**  ({clip['channel']})\n"
+    caption = (clip.get("heading", "") +
+               f"🎬 **{clip['title']}**  ({clip['channel']})\n"
                f"Clipped by **{clip['clipper']}**  •  <{clip['url']}>\n"
                f"Ready for TikTok (1080×1920)")
     payload = {"content": caption, "allowed_mentions": {"parse": []}}
@@ -599,6 +610,58 @@ def check_all(creators, seen, backfill):
     return failures
 
 
+REQUESTS_FILE = HERE / "requests.json"
+
+
+def run_requests(creators, seen):
+    """One-off jobs left in requests.json, e.g.
+    [{"type": "top", "channel": "j2hundred", "days": 7, "limit": 20}]
+    Each is done once, then the file is deleted."""
+    if not REQUESTS_FILE.exists():
+        return 0
+    from datetime import datetime, timedelta, timezone
+    jobs = json.loads(REQUESTS_FILE.read_text())
+    REQUESTS_FILE.unlink()                      # never run the same job twice
+    failures = 0
+    for job in jobs:
+        if job.get("type") != "top":
+            continue
+        ch = job["channel"].lower()
+        limit, days = int(job.get("limit", 20)), int(job.get("days", 7))
+        target = job.get("to") or creators.get(ch, "dm")
+        period = {1: "day", 7: "week", 30: "month"}.get(days, "all")
+        log(f"[{ch}] request: top {limit} clips from the last {days} days -> {target}")
+        try:
+            clips = fetch_latest_clips(ch, sort="view", period=period, want=limit * 2)
+            cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+            def recent(c):
+                try:
+                    return datetime.fromisoformat(c["created_at"].replace("Z", "+00:00")) >= cutoff
+                except Exception:
+                    return True
+            clips = [c for c in clips if recent(c)]
+            clips.sort(key=lambda c: -(c.get("views") or 0))
+            clips = clips[:limit]
+        except Exception as e:
+            failures += 1
+            log(f"  couldn't get the clips: {e}")
+            gh_error(f"{ch}: top clips request failed", e)
+            continue
+        log(f"  found {len(clips)} clips")
+        for rank, clip in enumerate(clips, 1):
+            views = f"{clip['views']:,} views" if clip.get("views") is not None else "views unknown"
+            clip["heading"] = f"🏆 **#{rank} of {len(clips)}** most viewed this week  •  {views}\n"
+            try:
+                process(clip, target)
+                seen.setdefault(ch, set()).add(clip["id"])
+                save_seen(seen)
+            except Exception as e:
+                failures += 1
+                log(f"  #{rank} failed: {e}")
+                gh_error(f"{ch}: top clip #{rank} failed", e)
+    return failures
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--render-only", metavar="VIDEO", help="just render a local video to rendered/ and exit")
@@ -623,7 +686,8 @@ def main():
     log(f"Watching {', '.join(creators)}")
     seen = load_seen()
     while True:
-        failures = check_all(creators, seen, args.backfill)
+        failures = run_requests(creators, seen)
+        failures += check_all(creators, seen, args.backfill)
         if args.once:
             sys.exit(1 if failures else 0)   # red cross on GitHub if anything failed
         time.sleep(POLL_MINUTES * 60)

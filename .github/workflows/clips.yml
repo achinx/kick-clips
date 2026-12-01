@@ -45,6 +45,7 @@ jobs:
             # save which clips were sent, so the next run doesn't resend them
             if [ -f seen_clips.json ]; then
               git add seen_clips.json
+              [ -f requests.json ] || git rm -q --cached --ignore-unmatch requests.json
               if ! git diff --cached --quiet; then
                 git commit -q -m "Update sent clips"
                 git pull -q --rebase && git push -q || echo "::warning::Couldn't save sent clips this time"
