@@ -44,8 +44,9 @@ STATE_FILE = HERE / "seen_clips.json"
 OUTPUT_DIR = HERE / "rendered"           # finished videos are kept here as well
 
 W, H = 1080, 1920                          # TikTok frame
-OVERLAY_WIDTH = 1000                       # banner width on screen (px)
-GAP_BELOW_CLIP = 40                        # space between clip and banner (px)
+OVERLAY_WIDTH = 1080                       # banner width on screen (px): full width, edge to edge
+CLIP_ZOOM = 1.12                           # zoom the clip in a little (sides get trimmed to fit 1080 wide)
+GAP_BELOW_CLIP = 0                         # 0 = banner's black bar touches the bottom of the clip
 BOTTOM_SAFE = 380                          # keep banner above TikTok's caption/buttons area
 
 BROWSER_HEADERS = {
@@ -126,21 +127,28 @@ def render_vertical(src, dest, max_mb=MAX_UPLOAD_MB):
     sw, sh, duration, has_audio = probe(src)
 
     # Fit the clip inside the frame (16:9 -> 1080x608), centred.
-    scale = min(W / sw, H / sh)
-    fw, fh = int(sw * scale) // 2 * 2, int(sh * scale) // 2 * 2
+    scale = min(W / sw, H / sh) * CLIP_ZOOM
+    zw, zh = int(sw * scale) // 2 * 2, int(sh * scale) // 2 * 2   # zoomed size
+    fw, fh = min(zw, W), min(zh, H)                                 # visible size after trimming
     fy = (H - fh) // 2
 
     # Banner directly under the clip, kept clear of TikTok's bottom UI.
     from PIL import Image
-    ow, oh_src = Image.open(OVERLAY_PNG).size
+    ov_img = Image.open(OVERLAY_PNG).convert("RGBA")
+    ow, oh_src = ov_img.size
     oh = round(oh_src * OVERLAY_WIDTH / ow)
-    oy = min(fy + fh + GAP_BELOW_CLIP, H - BOTTOM_SAFE - oh)
+    # Find where the solid bar starts (the KICK tab above it can sit over the clip).
+    alpha = ov_img.split()[3]
+    bar_top_src = next((y for y in range(oh_src)
+                        if sum(alpha.getpixel((x, y)) > 128 for x in range(0, ow, 4)) > ow // 4 * 0.9), 0)
+    bar_top = round(bar_top_src * OVERLAY_WIDTH / ow)
+    oy = min(fy + fh - bar_top + GAP_BELOW_CLIP, H - BOTTOM_SAFE - oh)
 
     filters = (
         # background: zoom to fill, blur (done small for speed), darken slightly
         f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
         f"scale={W//4}:{H//4},boxblur=12:3,scale={W}:{H},eq=brightness=-0.08:saturation=1.1[bg];"
-        f"[0:v]scale={fw}:{fh}[fg];"
+        f"[0:v]scale={zw}:{zh},crop={fw}:{fh}[fg];"
         f"[1:v]scale={OVERLAY_WIDTH}:-1[ov];"
         f"[bg][fg]overlay=(W-w)/2:{fy}[base];"
         f"[base][ov]overlay=(W-w)/2:{oy},format=yuv420p,fps=30[v]"
