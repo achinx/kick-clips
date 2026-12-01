@@ -62,6 +62,7 @@ SPLIT_TOP = 720                            # split-screen: height of the facecam
 FACECAM_EDGE_RATIO = 2.0                   # how sharp the facecam border must be (higher = stricter)
 SMALL_SIZE = (720, 1280)                   # used when a clip must be squeezed hard to fit Discord
 SMALL_BELOW_KBPS = 900                     # switch to SMALL_SIZE below this video bitrate
+REQUEST_CLIPS_PER_PASS = 3                 # one-off batches send this many per 2-minute pass
 SHOW_LIVE_STATUS = True                    # 🟢/🔴 in front of each creator's channel name
 BOTTOM_SAFE = 380                          # keep banner above TikTok's caption/buttons area
 
@@ -551,11 +552,37 @@ def load_seen():
     return {k: set(v) for k, v in data.items() if not k.startswith("_")}
 
 
+def persist():
+    """On GitHub: commit + push the sent-clips list (and request progress) straight
+    away, so a run that's cut short never resends anything."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    try:
+        subprocess.run(["git", "add", "-A", "--", str(STATE_FILE)], check=True, capture_output=True)
+        if REQUESTS_FILE.exists():
+            subprocess.run(["git", "add", "--", str(REQUESTS_FILE)], capture_output=True)
+        else:
+            subprocess.run(["git", "rm", "-q", "--cached", "--ignore-unmatch", str(REQUESTS_FILE)],
+                           capture_output=True)
+        if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode == 0:
+            return
+        subprocess.run(["git", "commit", "-q", "-m", "Update sent clips"], check=True, capture_output=True)
+        for _ in range(3):
+            if (subprocess.run(["git", "pull", "-q", "--rebase"], capture_output=True).returncode == 0 and
+                    subprocess.run(["git", "push", "-q"], capture_output=True).returncode == 0):
+                return
+            time.sleep(3)
+        log("  couldn't save progress to GitHub this time (will retry after the next clip)")
+    except Exception as e:
+        log(f"  couldn't save progress to GitHub: {e}")
+
+
 def save_seen(seen):
     out = {k: sorted(v) for k, v in sorted(seen.items())}
     if BASELINE:
         out["_baseline"] = BASELINE
     STATE_FILE.write_text(json.dumps(out, indent=1))
+    persist()
 
 
 def process(clip, target):
@@ -607,7 +634,7 @@ def check_creator(channel, target, seen, backfill):
 
 def check_all(creators, seen, backfill):
     failures = 0
-    for channel, target in creators.items():
+    for channel, target in creators.items():      # live emojis first: quick, and never held up
         if SHOW_LIVE_STATUS and target.startswith("#"):
             try:
                 live = fetch_is_live(channel)
@@ -617,6 +644,7 @@ def check_all(creators, seen, backfill):
                 failures += 1
                 log(f"[{channel}] live status update failed: {e}")
                 gh_error(f"{channel}: live status failed", e)
+    for channel, target in creators.items():      # then everyone's new clips
         try:
             failures += check_creator(channel, target, seen, backfill)
         except Exception as e:
@@ -637,10 +665,22 @@ def run_requests(creators, seen):
         return 0
     from datetime import datetime, timedelta, timezone
     jobs = json.loads(REQUESTS_FILE.read_text())
-    REQUESTS_FILE.unlink()                      # never run the same job twice
     failures = 0
+    budget = REQUEST_CLIPS_PER_PASS             # the rest waits for the next pass, so new clips aren't held up
+
+    def save_jobs():
+        remaining = [j for j in jobs if not j.get("finished")]
+        if remaining:
+            REQUESTS_FILE.write_text(json.dumps(jobs, indent=1))
+        elif REQUESTS_FILE.exists():
+            REQUESTS_FILE.unlink()
+        persist()
+
     for job in jobs:
+        if job.get("finished"):
+            continue
         if job.get("type") != "top":
+            job["finished"] = True
             continue
         ch = job["channel"].lower()
         limit, days = int(job.get("limit", 20)), int(job.get("days", 7))
@@ -648,6 +688,8 @@ def run_requests(creators, seen):
         period = {1: "day", 7: "week", 30: "month"}.get(days, "all")
         log(f"[{ch}] request: top {limit} clips from the last {days} days -> {target}")
         try:
+            if job.get("clips"):                # list already picked on an earlier pass
+                raise StopIteration
             clips = fetch_latest_clips(ch, sort="view", period=period, want=limit * 2)
             cutoff = datetime.now(timezone.utc) - timedelta(days=days)
             def recent(c):
@@ -658,23 +700,39 @@ def run_requests(creators, seen):
             clips = [c for c in clips if recent(c)]
             clips.sort(key=lambda c: -(c.get("views") or 0))
             clips = clips[:limit]
+            job["clips"] = clips                # fix the list now, so later passes send the same ranking
+            job["done"] = []
+            save_jobs()
+        except StopIteration:
+            clips = job["clips"]
         except Exception as e:
             failures += 1
             log(f"  couldn't get the clips: {e}")
             gh_error(f"{ch}: top clips request failed", e)
             continue
-        log(f"  found {len(clips)} clips")
+        log(f"  {len(clips)} clips, {len(job.get('done', []))} already sent")
         for rank, clip in enumerate(clips, 1):
+            if clip["id"] in job.get("done", []):
+                continue
+            if budget <= 0:
+                return failures                 # carry on next pass
+            budget -= 1
             views = f"{clip['views']:,} views" if clip.get("views") is not None else "views unknown"
             clip["heading"] = f"🏆 **#{rank} of {len(clips)}** most viewed this week  •  {views}\n"
             try:
                 process(clip, target)
                 seen.setdefault(ch, set()).add(clip["id"])
+                job.setdefault("done", []).append(clip["id"])
                 save_seen(seen)
+                save_jobs()
             except Exception as e:
                 failures += 1
                 log(f"  #{rank} failed: {e}")
                 gh_error(f"{ch}: top clip #{rank} failed", e)
+                job.setdefault("done", []).append(clip["id"])   # don't get stuck on a broken clip
+                save_jobs()
+        job["finished"] = True
+        save_jobs()
     return failures
 
 
@@ -702,8 +760,8 @@ def main():
     log(f"Watching {', '.join(creators)}")
     seen = load_seen()
     while True:
-        failures = run_requests(creators, seen)
-        failures += check_all(creators, seen, args.backfill)
+        failures = check_all(creators, seen, args.backfill)
+        failures += run_requests(creators, seen)
         if args.once:
             sys.exit(1 if failures else 0)   # red cross on GitHub if anything failed
         time.sleep(POLL_MINUTES * 60)
