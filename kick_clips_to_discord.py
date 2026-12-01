@@ -45,8 +45,13 @@ OUTPUT_DIR = HERE / "rendered"           # finished videos are kept here as well
 
 W, H = 1080, 1920                          # TikTok frame
 OVERLAY_WIDTH = 1080                       # banner width on screen (px): full width, edge to edge
-CLIP_ZOOM = 1.12                           # zoom the clip in a little (sides get trimmed to fit 1080 wide)
-GAP_BELOW_CLIP = 0                         # 0 = banner's black bar touches the bottom of the clip
+CLIP_ZOOM = 1.25                           # zoom the clip in a little (sides get trimmed to fit 1080 wide)
+BANNER_OVER_CLIP = True                    # banner sits over the bottom of the clip (its bottom edge = clip's bottom edge)
+GAP_BELOW_CLIP = 0                         # only used when BANNER_OVER_CLIP is False
+WATERMARK_PNG = HERE / "watermark.png"     # optional: centred just above the banner
+WATERMARK_WIDTH = 120                      # px
+WATERMARK_OPACITY = 0.20                   # 20%
+WATERMARK_GAP = 12                         # px between watermark and the top of the banner bar
 BOTTOM_SAFE = 380                          # keep banner above TikTok's caption/buttons area
 
 BROWSER_HEADERS = {
@@ -142,7 +147,17 @@ def render_vertical(src, dest, max_mb=MAX_UPLOAD_MB):
     bar_top_src = next((y for y in range(oh_src)
                         if sum(alpha.getpixel((x, y)) > 128 for x in range(0, ow, 4)) > ow // 4 * 0.9), 0)
     bar_top = round(bar_top_src * OVERLAY_WIDTH / ow)
-    oy = min(fy + fh - bar_top + GAP_BELOW_CLIP, H - BOTTOM_SAFE - oh)
+    if BANNER_OVER_CLIP:
+        oy = fy + fh - oh
+    else:
+        oy = fy + fh - bar_top + GAP_BELOW_CLIP
+    oy = min(oy, H - BOTTOM_SAFE - oh)
+
+    use_wm = WATERMARK_PNG.exists()
+    if use_wm:
+        wmw, wmh_src = Image.open(WATERMARK_PNG).size
+        wmh = round(wmh_src * WATERMARK_WIDTH / wmw)
+        wy = oy + bar_top - WATERMARK_GAP - wmh
 
     filters = (
         # background: zoom to fill, blur (done small for speed), darken slightly
@@ -151,11 +166,17 @@ def render_vertical(src, dest, max_mb=MAX_UPLOAD_MB):
         f"[0:v]scale={zw}:{zh},crop={fw}:{fh}[fg];"
         f"[1:v]scale={OVERLAY_WIDTH}:-1[ov];"
         f"[bg][fg]overlay=(W-w)/2:{fy}[base];"
-        f"[base][ov]overlay=(W-w)/2:{oy},format=yuv420p,fps=30[v]"
+        f"[base][ov]overlay=(W-w)/2:{oy}"
     )
+    if use_wm:
+        filters += (f"[b2];[2:v]scale={WATERMARK_WIDTH}:-1,format=rgba,"
+                    f"colorchannelmixer=aa={WATERMARK_OPACITY}[wm];"
+                    f"[b2][wm]overlay=(W-w)/2:{wy}")
+    filters += ",format=yuv420p,fps=30[v]"
 
     def encode(extra):
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-loop", "1", "-i", str(OVERLAY_PNG),
+               *(["-loop", "1", "-i", str(WATERMARK_PNG)] if use_wm else []),
                "-filter_complex", filters, "-map", "[v]"]
         if has_audio:
             cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "128k"]
