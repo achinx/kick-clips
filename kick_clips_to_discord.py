@@ -63,6 +63,7 @@ FACECAM_EDGE_RATIO = 2.0                   # how sharp the facecam border must b
 SMALL_SIZE = (720, 1280)                   # used when a clip must be squeezed hard to fit Discord
 SMALL_BELOW_KBPS = 900                     # switch to SMALL_SIZE below this video bitrate
 REQUEST_CLIPS_PER_PASS = 3                 # one-off batches send this many per 2-minute pass
+SEND_RAW = True                            # also send the original clip (no banner/watermark) first
 SEND_TEXT = False                          # title / clipped-by text with each video
 SEND_CAPTION = False                       # separate TikTok caption message after each video
 SHOW_LIVE_STATUS = True                    # 🟢/🔴 in front of each creator's channel name
@@ -589,17 +590,50 @@ def save_seen(seen):
     persist()
 
 
+def fit_raw(src, dest, max_mb=MAX_UPLOAD_MB):
+    """The original clip, untouched if it fits Discord; otherwise shrunk to fit
+    (same shape, lower resolution only when it has to squeeze hard)."""
+    limit = max_mb * 1024 * 1024 * 0.95
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-c", "copy",
+         "-movflags", "+faststart", str(dest)])
+    if dest.stat().st_size <= limit:
+        return dest
+    sw, sh, duration, has_audio = probe(src)
+    audio = 96 if has_audio else 0
+    kbps = max(int(limit * 8 / duration / 1000) - audio, 250)
+    height = sh if kbps >= 2500 else (720 if kbps >= 700 else 480)
+    height = min(height, sh)
+    log(f"  raw clip {dest.stat().st_size/1e6:.1f} MB is over the limit, re-encoding at {kbps} kbps, {height}p")
+    for _ in range(3):
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+               "-vf", f"scale=-2:{height}:flags=lanczos,format=yuv420p", "-c:v", "libx264", "-preset", "medium",
+               "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.2)}k", "-bufsize", f"{kbps * 2}k"]
+        cmd += ["-c:a", "aac", "-b:a", f"{audio}k"] if has_audio else ["-an"]
+        run(cmd + ["-movflags", "+faststart", str(dest)])
+        if dest.stat().st_size <= max_mb * 1024 * 1024:
+            break
+        kbps = int(kbps * 0.85)
+    return dest
+
+
 def process(clip, target):
     OUTPUT_DIR.mkdir(exist_ok=True)
     safe = "".join(ch if ch.isalnum() else "_" for ch in clip["title"])[:40].strip("_") or "clip"
-    final = OUTPUT_DIR / f"{clip['channel']}_{safe}_{clip['id'][-8:]}.mp4"
+    base = f"{clip['channel']}_{safe}_{clip['id'][-8:]}"
+    final = OUTPUT_DIR / f"{base}.mp4"
+    original = OUTPUT_DIR / f"{base}_raw.mp4"
     with tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp) / "raw.mp4"
         log("  downloading")
         download(clip["source"], raw)
+        if SEND_RAW:
+            fit_raw(raw, original)
         log("  rendering 9:16")
         render_vertical(raw, final, banner_for(clip["channel"]), layout=LAYOUTS.get(clip["channel"]))
-    log(f"  posting to Discord ({final.stat().st_size/1e6:.1f} MB)")
+    if SEND_RAW:   # 1) the original clip, no banner or watermark
+        log(f"  posting raw clip ({original.stat().st_size/1e6:.1f} MB)")
+        post_to_discord(original, clip, target)
+    log(f"  posting edited clip ({final.stat().st_size/1e6:.1f} MB)")   # 2) the TikTok-ready version
     post_to_discord(final, clip, target)
 
 
