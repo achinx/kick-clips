@@ -98,7 +98,8 @@ def load_creators():
         name = k.strip().lower()
         if isinstance(v, dict):                 # {"channel": "#x", "facecam": {...}, "main": {...}}
             targets[name] = str(v.get("channel", "dm")).strip()
-            LAYOUTS[name] = {"facecam": v.get("facecam"), "main": v.get("main"), "hashtags": v.get("hashtags")}
+            LAYOUTS[name] = {"facecam": v.get("facecam"), "main": v.get("main"), "hashtags": v.get("hashtags"),
+                             "watermark": v.get("watermark", True)}
         else:
             targets[name] = str(v).strip()
     return targets
@@ -317,7 +318,7 @@ def render_vertical(src, dest, banner, max_mb=MAX_UPLOAD_MB, layout=None):
     if not split:
         oy = min(oy, H - BOTTOM_SAFE - oh)
 
-    use_wm = WATERMARK_PNG.exists()
+    use_wm = WATERMARK_PNG.exists() and (layout or {}).get("watermark", True) is not False
     if use_wm:
         wmw, wmh_src = Image.open(WATERMARK_PNG).size
         wy = oy + bar_top - WATERMARK_GAP - round(wmh_src * WATERMARK_WIDTH / wmw)

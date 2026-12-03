@@ -2,7 +2,10 @@
   "sonnyreeves": "#sonny-reeves",
   "dgdecor": "#dg-decor",
   "j2hundred": "#j2-hundred",
-  "hstikkytokky": "#hstikkytokky",
+  "hstikkytokky": {
+    "channel": "#hstikkytokky",
+    "watermark": false
+  },
   "edmatthews": "#edmatthews",
   "bigstacks": "#bigstacks",
   "kingofmarbs": "#kingofmarbs"
